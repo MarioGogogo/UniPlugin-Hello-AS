@@ -5,6 +5,10 @@ import android.content.Context;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.text.TextUtils;
 import android.util.Log;
 import android.view.View;
@@ -101,19 +105,97 @@ public class WebViewComponent extends UniComponent<FrameLayout> {
             Log.d(TAG, "延迟加载暂存的 HTML 内容");
             mWebView.post(() -> {
                 Log.d(TAG, "开始加载暂存的 HTML 内容");
+                if (mWebView == null) return;
+                cancelLoad();
                 mWebView.loadDataWithBaseURL(null, mHtmlContent, "text/html", "UTF-8", null);
             });
         } else if (!TextUtils.isEmpty(mUrl)) {
             Log.d(TAG, "延迟加载 URL: " + mUrl);
-            mWebView.post(() -> {
-                Log.d(TAG, "开始加载 URL: " + mUrl);
-                mWebView.loadUrl(mUrl);
-            });
+            postLoadUrl(mUrl);
         } else {
             Log.w(TAG, "警告：没有 URL 或 HTML 内容可加载");
         }
 
         return container;
+    }
+
+    private static final int DEFAULT_LOAD_TIMEOUT_MS = 20_000;
+    private int loadTimeoutMs = DEFAULT_LOAD_TIMEOUT_MS;
+    private final Handler loadHandler = new Handler(Looper.getMainLooper());
+    private PageLoad activeLoad;
+
+    @UniComponentProp(name = "loadTimeoutMs")
+    public void setLoadTimeoutMs(int ms) {
+        loadTimeoutMs = ms > 0 ? ms : DEFAULT_LOAD_TIMEOUT_MS;
+    }
+
+    // 每次导航独立持有定时任务。重定向只更新 URL，不延长截止时间。
+    private final class PageLoad implements Runnable {
+        String url;
+        final int timeoutMs = loadTimeoutMs;
+
+        PageLoad(String url) {
+            this.url = url;
+        }
+
+        @Override
+        public void run() {
+            if (activeLoad != this || mWebView == null) return;
+            // stopLoading 可能触发 onPageFinished，先结束本次加载。
+            cancelLoad();
+            mWebView.stopLoading();
+            sendPageError(url, WebViewClient.ERROR_TIMEOUT, "页面加载超时（" + timeoutMs + "ms）");
+        }
+    }
+
+    private void beginLoad(String url) {
+        cancelLoad();
+        activeLoad = new PageLoad(url);
+        loadHandler.postDelayed(activeLoad, activeLoad.timeoutMs);
+    }
+
+    private void cancelLoad() {
+        if (activeLoad != null) {
+            loadHandler.removeCallbacks(activeLoad);
+            activeLoad = null;
+        }
+    }
+
+    // HTTP 请求不携带 # 后的路由，H5 也可能在加载期间更新它。
+    private static String documentUrl(String url) {
+        if (url == null) return null;
+        int hash = url.indexOf('#');
+        return hash < 0 ? url : url.substring(0, hash);
+    }
+
+    private boolean completeLoad(String url) {
+        if (activeLoad == null || !TextUtils.equals(documentUrl(activeLoad.url), documentUrl(url))) {
+            return false;
+        }
+        cancelLoad();
+        return true;
+    }
+
+    private void sendPageError(String url, int code, String description) {
+        JSONObject data = new JSONObject();
+        data.put("errorCode", code);
+        data.put("description", description != null ? description : "");
+        data.put("failingUrl", url);
+        data.put("url", url);
+        if (code >= 400) data.put("statusCode", code);
+        if (onPageErrorCallback != null) {
+            onPageErrorCallback.invokeAndKeepAlive(data);
+        }
+        fireEvent("onpageerror", createEventParams(data));
+    }
+
+    private void postLoadUrl(String url) {
+        WebView view = mWebView;
+        view.post(() -> {
+            if (view != mWebView || !url.equals(mUrl)) return;
+            beginLoad(url);
+            view.loadUrl(url);
+        });
     }
 
     /**
@@ -204,6 +286,9 @@ public class WebViewComponent extends UniComponent<FrameLayout> {
             @Override
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
                 super.onPageStarted(view, url, favicon);
+                if (view != mWebView) return;
+                if (activeLoad == null) beginLoad(url);
+                else activeLoad.url = url;
                 Log.d(TAG, "===== onPageStarted 被触发，url=" + url);
                 Log.d(TAG, "===== 当前 onPageStartCallback=" + (onPageStartCallback != null ? "已绑定 ✓" : "未绑定 ✗"));
                 JSONObject data = new JSONObject();
@@ -220,6 +305,7 @@ public class WebViewComponent extends UniComponent<FrameLayout> {
             @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
+                if (view != mWebView || !completeLoad(url)) return;
                 Log.d(TAG, "页面加载完成：" + url + ", 标题：" + view.getTitle());
                 JSONObject data = new JSONObject();
                 data.put("url", url);
@@ -242,42 +328,30 @@ public class WebViewComponent extends UniComponent<FrameLayout> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     return;
                 }
-                Log.e(TAG, "加载失败 (old API): errorCode=" + errorCode + ", description=" + description + ", url=" + failingUrl);
-                JSONObject data = new JSONObject();
-                data.put("errorCode", errorCode);
-                data.put("description", description != null ? description : "");
-                data.put("failingUrl", failingUrl);
-                data.put("url", failingUrl);
-                if (onPageErrorCallback != null) {
-                    onPageErrorCallback.invokeAndKeepAlive(data);
+                if (view == mWebView && completeLoad(failingUrl)) {
+                    sendPageError(failingUrl, errorCode, description);
                 }
-                fireEvent("onpageerror", createEventParams(data));
             }
 
             @Override
-            public void onReceivedError(WebView view, android.webkit.WebResourceRequest request, android.webkit.WebResourceError error) {
-                super.onReceivedError(view, request, error);
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    Log.e(TAG, "加载失败 (new API): errorCode=" + error.getErrorCode() + ", description=" + error.getDescription() + ", url=" + request.getUrl().toString());
+            public void onReceivedError(WebView view, WebResourceRequest request, android.webkit.WebResourceError error) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || view != mWebView
+                        || !request.isForMainFrame()) return;
+                String url = request.getUrl().toString();
+                if (completeLoad(url)) {
+                    CharSequence description = error.getDescription();
+                    sendPageError(url, error.getErrorCode(), description == null ? "" : description.toString());
                 }
-                if (!request.isForMainFrame()) {
-                    Log.d(TAG, "子资源加载失败，忽略：" + request.getUrl().toString());
-                    return;
+            }
+
+            @Override
+            public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse response) {
+                if (view != mWebView || !request.isForMainFrame()) return;
+                int status = response.getStatusCode();
+                String url = request.getUrl().toString();
+                if (status >= 400 && completeLoad(url)) {
+                    sendPageError(url, status, "HTTP " + status + " " + response.getReasonPhrase());
                 }
-                JSONObject data = new JSONObject();
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    data.put("errorCode", error.getErrorCode());
-                    data.put("description", error.getDescription() != null ? error.getDescription() : "");
-                } else {
-                    data.put("errorCode", -1);
-                    data.put("description", "");
-                }
-                data.put("failingUrl", request.getUrl().toString());
-                data.put("url", request.getUrl().toString());
-                if (onPageErrorCallback != null) {
-                    onPageErrorCallback.invokeAndKeepAlive(data);
-                }
-                fireEvent("onpageerror", createEventParams(data));
             }
         });
 
@@ -412,6 +486,7 @@ public class WebViewComponent extends UniComponent<FrameLayout> {
         // 1) 服务器返回附件（Content-Disposition: attachment 或不可渲染 MIME）时由系统 DownloadManager 落盘
         // 2) H5 blob: 下载由 JsBridge 的 blobDownload 消息接管（见 onPageFinished 注入的拦截脚本）
         webView.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) -> {
+            completeLoad(url);
             Log.d(TAG, "onDownloadStart: url=" + url + ", mime=" + mimetype + ", size=" + contentLength);
             startNativeDownload(url, userAgent, contentDisposition, mimetype);
         });
@@ -433,10 +508,7 @@ public class WebViewComponent extends UniComponent<FrameLayout> {
             mUrl = url;
             if (mWebView != null) {
                 Log.d(TAG, "WebView 已就绪，延迟加载 URL: " + mUrl);
-                mWebView.post(() -> {
-                    Log.d(TAG, "开始加载 URL: " + mUrl);
-                    mWebView.loadUrl(mUrl);
-                });
+                postLoadUrl(mUrl);
             }
         } else {
             Log.e(TAG, "url 为空");
@@ -451,6 +523,7 @@ public class WebViewComponent extends UniComponent<FrameLayout> {
         if (!TextUtils.isEmpty(html)) {
             mHtmlContent = sanitizeHtml(html);
             if (mWebView != null) {
+                cancelLoad();
                 mWebView.loadDataWithBaseURL(null, mHtmlContent, "text/html", "UTF-8", null);
             }
         }
@@ -527,6 +600,8 @@ public class WebViewComponent extends UniComponent<FrameLayout> {
     @UniJSMethod
     public void reload() {
         if (mWebView != null) {
+            String url = mWebView.getUrl();
+            if (!TextUtils.isEmpty(url)) beginLoad(url);
             mWebView.reload();
         }
     }
@@ -537,6 +612,7 @@ public class WebViewComponent extends UniComponent<FrameLayout> {
     @UniJSMethod
     public void goBack() {
         if (mWebView != null && mWebView.canGoBack()) {
+            cancelLoad();
             mWebView.goBack();
         }
     }
@@ -563,6 +639,7 @@ public class WebViewComponent extends UniComponent<FrameLayout> {
     @UniJSMethod
     public void goForward() {
         if (mWebView != null && mWebView.canGoForward()) {
+            cancelLoad();
             mWebView.goForward();
         }
     }
@@ -642,13 +719,13 @@ public class WebViewComponent extends UniComponent<FrameLayout> {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
             mWebView.evaluateJavascript(js, result -> {
                 Log.d(TAG, "clearSessionAndReload: 会话数据已清除，开始 reload");
-                mWebView.reload();
+                reload();
             });
         } else {
             mWebView.loadUrl("javascript:" + js);
             mWebView.postDelayed(() -> {
                 Log.d(TAG, "clearSessionAndReload: 会话数据已清除，开始 reload");
-                mWebView.reload();
+                reload();
             }, 300);
         }
     }
@@ -658,6 +735,7 @@ public class WebViewComponent extends UniComponent<FrameLayout> {
      */
     @Override
     public void destroy() {
+        cancelLoad();
         if (mWebView != null) {
             if (USE_WEBVIEW_POOL) {
                 // 回收到池中，而不是销毁
@@ -700,6 +778,7 @@ public class WebViewComponent extends UniComponent<FrameLayout> {
             // 清空缓存（可选）
             // mWebView.clearCache(true);
 
+            cancelLoad();
             // 加载空白页
             mWebView.loadUrl("about:blank");
 
@@ -731,6 +810,7 @@ public class WebViewComponent extends UniComponent<FrameLayout> {
      */
     @UniJSMethod
     public void clearPool() {
+        cancelLoad();
         if (USE_WEBVIEW_POOL) {
             Log.d(TAG, "清理 WebView 池: " + mPoolName);
             WebViewPool.getInstance().clearPool(mPoolName);
